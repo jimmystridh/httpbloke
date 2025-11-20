@@ -1,0 +1,118 @@
+{
+  "name": "httpbloke",
+  "displayName": "HTTP Bloke",
+  "description": "Browse .http files in a tree, open requests in a rich panel, and send them without leaving VS Code.",
+  "version": "0.0.1",
+  "publisher": "local-dev",
+  "engines": {
+    "vscode": "^1.84.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onView:httpExplorer",
+    "onCommand:httpbloke.refresh",
+    "onCommand:httpbloke.openRequest",
+    "onCommand:httpbloke.openSource"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "httpbloke",
+          "title": "HTTP Bloke",
+          "icon": "resources/http.svg"
+        }
+      ]
+    },
+    "views": {
+      "httpbloke": [
+        {
+          "id": "httpExplorer",
+          "name": "Collections"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "httpbloke.refresh",
+        "title": "HTTP Bloke: Refresh Tree"
+      },
+      {
+        "command": "httpbloke.openRequest",
+        "title": "HTTP Bloke: Open Request"
+      },
+      {
+        "command": "httpbloke.openSource",
+        "title": "HTTP Bloke: Open Source"
+      },
+      {
+        "command": "httpbloke.sort.natural",
+        "title": "HTTP Bloke: Sort Requests by File Order"
+      },
+      {
+        "command": "httpbloke.sort.alpha",
+        "title": "HTTP Bloke: Sort Requests Alphabetically"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "httpbloke.refresh",
+          "when": "view == httpExplorer",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "httpbloke.openRequest",
+          "when": "view == httpExplorer && viewItem == httpRequest"
+        },
+        {
+          "command": "httpbloke.openSource",
+          "when": "view == httpExplorer && viewItem == httpRequest"
+        },
+        {
+          "command": "httpbloke.sort.natural",
+          "when": "view == httpExplorer && viewItem == httpFile",
+          "group": "navigation"
+        },
+        {
+          "command": "httpbloke.sort.alpha",
+          "when": "view == httpExplorer && viewItem == httpFile",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "HTTP Bloke",
+      "properties": {
+        "httpbloke.additionalRoots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra absolute or workspace-relative folders to scan for .http files (e.g. /Users/js/code/worktrees/visma.administration/tremendous/Source/BFS)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -w -p .",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.30",
+    "@types/node-fetch": "^2.6.4",
+    "@types/vscode": "^1.84.0",
+    "typescript": "^5.3.3",
+    "vitest": "^1.5.0"
+  },
+  "dependencies": {
+    "node-fetch": "^2.6.11"
+  }
+}
