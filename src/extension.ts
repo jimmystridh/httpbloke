@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import fetch from 'node-fetch';
 import { ParsedFile, PlainRequest, sendRequestWithState, parseHttpText, clearRuntimeState } from './httpEngine';
+import { openFileConfigPanel } from './filePanel';
 
 type HttpRequest = PlainRequest & { file: vscode.Uri };
 
@@ -31,11 +32,62 @@ type RequestNode = {
 type TreeNode = FolderNode | FileNode | RequestNode;
 type MethodIconCache = Map<string, vscode.Uri>;
 
+class HttpDragAndDropController implements vscode.TreeDragAndDropController<TreeNode> {
+  dragMimeTypes = ['application/vnd.httpbloke-request'];
+  dropMimeTypes = ['application/vnd.httpbloke-request'];
+
+  constructor(private provider: HttpTreeDataProvider) {}
+
+  handleDrag(source: readonly TreeNode[], dataTransfer: vscode.DataTransfer) {
+    const node = source.find(s => (s as RequestNode).type === 'request') as RequestNode | undefined;
+    if (!node || node.type !== 'request') {
+      return;
+    }
+    const payload = {
+      id: node.request.id,
+      file: node.request.file.fsPath
+    };
+    dataTransfer.set('application/vnd.httpbloke-request', new vscode.DataTransferItem(JSON.stringify(payload)));
+  }
+
+  async handleDrop(target: TreeNode | undefined, dataTransfer: vscode.DataTransfer) {
+    const item = dataTransfer.get('application/vnd.httpbloke-request');
+    if (!item) {
+      return;
+    }
+    let parsed: { id: string; file: string };
+    try {
+      parsed = JSON.parse(item.value.toString());
+    } catch {
+      return;
+    }
+    const targetNode = target;
+    if (!targetNode || (targetNode.type !== 'request' && targetNode.type !== 'file')) {
+      return;
+    }
+
+    const targetFile = targetNode.type === 'request' ? targetNode.request.file.fsPath : targetNode.uri.fsPath;
+    if (parsed.file !== targetFile) {
+      return;
+    }
+    if (!this.provider.isNaturalSort()) {
+      vscode.window.showInformationMessage('Reordering is only available in natural order.');
+      return;
+    }
+
+    const targetId = targetNode.type === 'request' ? targetNode.request.id : undefined;
+    const position = 'before';
+    await this.provider.reorderRequestsInFile(vscode.Uri.file(parsed.file), parsed.id, targetId, position);
+  }
+}
+
 export function activate(context: vscode.ExtensionContext) {
   const provider = new HttpTreeDataProvider(context);
+  const dnd = new HttpDragAndDropController(provider);
   const treeView = vscode.window.createTreeView('httpExplorer', {
     treeDataProvider: provider,
-    showCollapseAll: true
+    showCollapseAll: true,
+    dragAndDropController: dnd
   });
 
   context.subscriptions.push(
@@ -67,16 +119,10 @@ export function activate(context: vscode.ExtensionContext) {
         provider.togglePin(request, false);
       }
     }),
-    vscode.commands.registerCommand('httpbloke.sortFile.natural', (arg: unknown) => {
-      const fileNode = toFileNode(arg);
-      if (fileNode) {
-        provider.setFileSort(fileNode.uri, 'natural');
-      }
-    }),
-    vscode.commands.registerCommand('httpbloke.sortFile.alpha', (arg: unknown) => {
-      const fileNode = toFileNode(arg);
-      if (fileNode) {
-        provider.setFileSort(fileNode.uri, 'alphabetical');
+    vscode.commands.registerCommand('httpbloke.openFileConfig', (arg: unknown) => {
+      const file = toFileNode(arg);
+      if (file) {
+        openFileConfigPanel(context, provider, file.uri);
       }
     }),
     vscode.workspace.onDidChangeConfiguration(event => {
@@ -95,7 +141,7 @@ export function deactivate() {
 
 export { openSource };
 
-class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
+export class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
   private tree: TreeNode[] = [];
   private emitter = new vscode.EventEmitter<TreeNode | undefined | void>();
   private watchers: vscode.FileSystemWatcher[] = [];
@@ -143,12 +189,6 @@ class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
     this.refresh();
   }
 
-  setFileSort(file: vscode.Uri, order: 'natural' | 'alphabetical') {
-    this.perFileSort.set(file.fsPath, order);
-    this.context.globalState.update('httpbloke.perFileSort', Object.fromEntries(this.perFileSort));
-    this.refresh();
-  }
-
   togglePin(request: HttpRequest, value: boolean) {
     const id = request.id;
     if (value) {
@@ -180,6 +220,11 @@ class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
       if (element.description) {
         item.tooltip = element.description;
       }
+      item.command = {
+        command: 'httpbloke.openFileConfig',
+        title: 'Edit File Variables',
+        arguments: [element]
+      };
       return item;
     }
 
@@ -213,6 +258,9 @@ class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
       arguments: [request]
     };
     return item;
+  }
+  isNaturalSort(): boolean {
+    return this.sortOrder === 'natural';
   }
 
   getChildren(element?: TreeNode): vscode.ProviderResult<TreeNode[]> {
@@ -320,7 +368,7 @@ class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
           sortNodes(n.children, 'folder');
         }
         if (n.type === 'file') {
-          const order = this.perFileSort.get(n.uri.fsPath) || this.sortOrder;
+          const order = this.sortOrder;
           reorderRequests(n, order, this.pinned);
         }
       });
@@ -418,6 +466,50 @@ class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
     this.watchers.forEach(w => w.dispose());
     this.emitter.dispose();
   }
+
+  async reorderRequestsInFile(file: vscode.Uri, fromId: string, targetId: string | undefined, position: 'before' | 'after' | string) {
+    const buffer = await vscode.workspace.fs.readFile(file);
+    const text = buffer.toString();
+    const lines = text.split(/\r?\n/);
+    const parsed = parseHttpText(text, file.fsPath);
+    if (parsed.requests.length === 0) return;
+    const requests = parsed.requests;
+    const blocks: { id: string; text: string }[] = [];
+    const starts = requests
+      .map(r => r.startLine ?? 0)
+      .sort((a, b) => a - b);
+    const preambleEnd = starts[0];
+    const preamble = lines.slice(0, preambleEnd).join('\n');
+
+    for (let i = 0; i < requests.length; i++) {
+      const startLine = requests[i].startLine ?? 0;
+      const endLine = i < requests.length - 1 ? requests[i + 1].startLine ?? lines.length : lines.length;
+      const blockText = lines.slice(startLine, endLine).join('\n');
+      blocks.push({ id: requests[i].id, text: blockText });
+    }
+
+    const fromIdx = blocks.findIndex(b => b.id === fromId);
+    const toIdx = targetId ? blocks.findIndex(b => b.id === targetId) : blocks.length - 1;
+    if (fromIdx === -1 || toIdx === -1) {
+      return;
+    }
+    const [moved] = blocks.splice(fromIdx, 1);
+    const normalizedPos = position === 'after' ? 'after' : 'before';
+    let insertPos = normalizedPos === 'after' ? toIdx : toIdx;
+    if (normalizedPos === 'after' && fromIdx < toIdx) {
+      insertPos = toIdx;
+    } else if (normalizedPos === 'after' && fromIdx > toIdx) {
+      insertPos = toIdx + 1;
+    } else if (normalizedPos === 'before' && fromIdx < toIdx) {
+      insertPos = toIdx - 1;
+    }
+    blocks.splice(Math.min(insertPos, blocks.length), 0, moved);
+
+    const newContent = [preamble, ...blocks.map(b => b.text)].filter(Boolean).join('\n');
+    await vscode.workspace.fs.writeFile(file, Buffer.from(newContent));
+    clearRuntimeState(file.fsPath);
+    await this.refresh();
+  }
 }
 
 async function openRequestPanel(context: vscode.ExtensionContext, provider: HttpTreeDataProvider, request: HttpRequest) {
@@ -456,6 +548,8 @@ async function openRequestPanel(context: vscode.ExtensionContext, provider: Http
         fileKey: request.file.fsPath
       };
       try {
+        console.log('[httpbloke] host got send', req.method, req.url);
+        panel.webview.postMessage({ type: 'ack' });
         const fileText = (await vscode.workspace.fs.readFile(request.file)).toString();
         const result = await sendRequestWithState(req, fileText, fetch as any);
         panel.webview.postMessage({
@@ -595,19 +689,25 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
         <style nonce="${nonce}">
           :root {
             color-scheme: light dark;
-            --bg: linear-gradient(135deg, #0e1117, #17212e);
-            --panel: rgba(255, 255, 255, 0.03);
-            --muted: #98a1b3;
-            --accent: #22c55e;
-            --danger: #ef4444;
-            --border: rgba(255,255,255,0.08);
-            --shadow: 0 20px 60px rgba(0,0,0,0.25);
+            --bg: var(--vscode-editor-background, #0f172a);
+            --panel: var(--vscode-sideBar-background, #111827);
+            --text: var(--vscode-editor-foreground, #e5e7eb);
+            --muted: var(--vscode-descriptionForeground, #94a3b8);
+            --accent: var(--vscode-button-background, #22c55e);
+            --accent-fg: var(--vscode-button-foreground, #0b111c);
+            --danger: var(--vscode-errorForeground, #ef4444);
+            --border: var(--vscode-panel-border, rgba(255,255,255,0.08));
+            --input-bg: var(--vscode-input-background, rgba(255,255,255,0.04));
+            --input-border: var(--vscode-input-border, var(--border));
+            --pill-bg: var(--vscode-badge-background, rgba(255,255,255,0.06));
+            --pill-fg: var(--vscode-badge-foreground, var(--text));
+            --shadow: 0 12px 40px rgba(0,0,0,0.22);
           }
           * { box-sizing: border-box; }
           body {
             margin: 0;
             font-family: "Work Sans", "SF Pro Display", "Fira Sans", system-ui, sans-serif;
-            color: #e5e7eb;
+            color: var(--text);
             background: var(--bg);
           }
           .shell { padding: 18px 18px 26px; display: grid; grid-template-columns: 360px 1fr; gap: 18px; min-height: 100vh; }
@@ -628,15 +728,15 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
             color: #c8d0e0;
             margin: 6px 0 12px;
           }
-          .method-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 12px; background: rgba(255,255,255,0.06); border: 1px solid var(--border); font-weight: 650; }
+          .method-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 12px; background: var(--pill-bg); border: 1px solid var(--border); font-weight: 650; color: var(--pill-fg); }
           .method-chip select { background: transparent; border: none; color: inherit; font: inherit; }
           .url-input {
             width: 100%;
             padding: 10px 12px;
             border-radius: 12px;
-            border: 1px solid var(--border);
-            background: rgba(0,0,0,0.35);
-            color: #f8fafc;
+            border: 1px solid var(--input-border);
+            background: var(--input-bg);
+            color: var(--text);
           }
           label {
             font-size: 12px;
@@ -653,9 +753,9 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
           }
           .triple-row { display:grid; grid-template-columns: 1fr 1fr 1fr 42px; gap:6px; align-items:center; margin-bottom:6px; }
           .input {
-            background: rgba(255,255,255,0.04);
-            border: 1px solid var(--border);
-            color: #f5f7fb;
+            background: var(--input-bg);
+            border: 1px solid var(--input-border);
+            color: var(--text);
             border-radius: 10px;
             padding: 8px 10px;
           }
@@ -675,13 +775,13 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
             gap: 8px;
             padding: 10px 16px;
             border-radius: 12px;
-            color: #0b111c;
-            background: linear-gradient(135deg, #22c55e, #4ade80);
-            box-shadow: 0 16px 30px rgba(34,197,94,0.28);
+            color: var(--accent-fg);
+            background: var(--accent);
+            box-shadow: 0 8px 20px rgba(0,0,0,0.18);
           }
           .btn.secondary {
-            background: rgba(255,255,255,0.06);
-            color: #e5e7eb;
+            background: var(--pill-bg);
+            color: var(--text);
             box-shadow: none;
           }
           .pill {
@@ -690,8 +790,9 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
             padding: 6px 12px;
             border-radius: 999px;
             border: 1px solid var(--border);
-            color: var(--muted);
+            color: var(--pill-fg);
             gap: 8px;
+            background: var(--pill-bg);
           }
           .response-card {
             margin-top: 14px;
@@ -737,7 +838,18 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
           .tab.active { background:rgba(34,197,94,0.12); border-color:rgba(34,197,94,0.4); color:#86efac; }
           .stack { display:flex; flex-direction:column; gap:10px; }
           .chip { display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border-radius:10px; border:1px solid var(--border); color:var(--muted); }
-          .pill-btn { background:rgba(255,255,255,0.05); border:1px solid var(--border); color:#e5e7eb; padding:8px 12px; border-radius:10px; cursor:pointer; }
+          .pill-btn { background:var(--pill-bg); border:1px solid var(--border); color:var(--text); padding:8px 12px; border-radius:10px; cursor:pointer; }
+          .align-start { align-items: flex-start; }
+          .mb8 { margin-bottom:8px; }
+          .mt6 { margin-top:6px; }
+          .mt8 { margin-top:8px; }
+          .mt10 { margin-top:10px; }
+          .desc { white-space: pre-line; color: var(--muted); }
+          .status-ok { color: var(--accent); }
+          .status-bad { color: var(--danger); }
+          .danger-text { color: var(--danger); }
+          .hidden { display: none; }
+          .justify-between { justify-content: space-between; }
         </style>
       </head>
       <body>
@@ -749,7 +861,7 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
                 <label for="name">Name</label>
                 <input class="url-input" id="name" placeholder="Request name" />
               </div>
-              <div id="descriptionText" class="mini" style="white-space:pre-line;color:#cbd5e1;"></div>
+              <div id="descriptionText" class="mini desc"></div>
               <div class="method-chip">
                 <span>Method</span>
                 <select id="method">
@@ -759,11 +871,11 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
               <div>
                 <label for="url">URL</label>
                 <input class="url-input" id="url" placeholder="https://api.example.com/path" />
-                <div class="mini" style="margin-top:6px;">Params tab lets you edit query string key/values.</div>
+                <div class="mini mt6">Params tab lets you edit query string key/values.</div>
               </div>
-              <div class="row" style="align-items:flex-start;">
-                <button class="btn" id="sendBtn">Send</button>
-                <button class="btn secondary" id="openSource">Open source</button>
+              <div class="row align-start">
+                <button class="btn" id="sendBtn" type="button">Send</button>
+                <button class="btn secondary" id="openSource" type="button">Open source</button>
               </div>
               <div class="chip">Start line: <span id="metaLine">—</span></div>
             </div>
@@ -778,36 +890,36 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
               <div class="tab" data-tab="vars">Vars</div>
             </div>
             <div id="params" class="tab-panel">
-              <div class="row" style="margin-bottom:8px;">
+              <div class="row mb8">
                 <span class="mini">Query parameters attached to the URL. Blank keys are ignored.</span>
-                <button class="pill-btn" id="addParam">Add param</button>
+                <button class="pill-btn" id="addParam" type="button">Add param</button>
               </div>
               <div id="paramsContainer"></div>
             </div>
-            <div id="headers" class="tab-panel" style="display:none;">
-              <div class="row" style="margin-bottom:8px;">
+            <div id="headers" class="tab-panel hidden">
+              <div class="row mb8">
                 <span class="mini">Headers applied to this request.</span>
-                <button class="pill-btn" id="addHeader">Add header</button>
+                <button class="pill-btn" id="addHeader" type="button">Add header</button>
               </div>
               <div id="headersContainer"></div>
             </div>
-            <div id="body" class="tab-panel" style="display:none;">
-              <div class="row" style="margin-bottom:8px;">
+            <div id="body" class="tab-panel hidden">
+              <div class="row mb8">
                 <span class="mini">Raw body; sent as-is unless method is GET/HEAD.</span>
-                <button class="pill-btn" id="prettyJson">Pretty JSON</button>
+                <button class="pill-btn" id="prettyJson" type="button">Pretty JSON</button>
               </div>
               <textarea class="input" id="bodyInput" placeholder="{\"id\":123}"></textarea>
             </div>
-            <div id="response" class="tab-panel" style="display:none;">
+            <div id="response" class="tab-panel hidden">
               <div id="responseCard" class="response-card mini">No request sent yet.</div>
             </div>
-            <div id="vars" class="tab-panel" style="display:none;">
-              <div class="row" style="margin-bottom:8px;">
+            <div id="vars" class="tab-panel hidden">
+              <div class="row mb8">
                 <span class="mini">Resolved variables; overrides apply only to this request.</span>
-                <button class="pill-btn" id="addOverride">Add override</button>
+                <button class="pill-btn" id="addOverride" type="button">Add override</button>
               </div>
               <div id="varsView" class="response-card mini">No variables resolved yet.</div>
-              <div class="row" style="margin-top:10px;">
+              <div class="row mt10">
                 <span class="mini">Overrides</span>
               </div>
               <div id="overridesContainer"></div>
@@ -815,30 +927,34 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
           </div>
         </div>
         <script nonce="${nonce}">
-          const vscode = acquireVsCodeApi();
-          const initial = ${initialPayload};
+          (function() {
+          var vscode = acquireVsCodeApi();
+          var initial = ${initialPayload};
 
-          const urlInput = document.getElementById('url');
-          const nameInput = document.getElementById('name');
-          const bodyInput = document.getElementById('bodyInput');
-          const methodSelect = document.getElementById('method');
-  const responseCard = document.getElementById('responseCard');
-  const sendBtn = document.getElementById('sendBtn');
-  const addHeaderBtn = document.getElementById('addHeader');
-  const addParamBtn = document.getElementById('addParam');
-  const openSourceBtn = document.getElementById('openSource');
-  const paramsContainer = document.getElementById('paramsContainer');
-  const headersContainer = document.getElementById('headersContainer');
-  const prettyBtn = document.getElementById('prettyJson');
-  const metaLine = document.getElementById('metaLine');
-  const descriptionText = document.getElementById('descriptionText');
-  const varsView = document.getElementById('varsView');
-  const overridesContainer = document.getElementById('overridesContainer');
-  const addOverrideBtn = document.getElementById('addOverride');
-  const varsView = document.getElementById('varsView');
-  const overridesContainer = document.getElementById('overridesContainer');
-  const addOverrideBtn = document.getElementById('addOverride');
+          var urlInput = document.getElementById('url');
+          var nameInput = document.getElementById('name');
+          var bodyInput = document.getElementById('bodyInput');
+          var methodSelect = document.getElementById('method');
+          var responseCard = document.getElementById('responseCard');
+          var sendBtn = document.getElementById('sendBtn');
+          var addHeaderBtn = document.getElementById('addHeader');
+          var addParamBtn = document.getElementById('addParam');
+          var openSourceBtn = document.getElementById('openSource');
+          var paramsContainer = document.getElementById('paramsContainer');
+          var headersContainer = document.getElementById('headersContainer');
+          var prettyBtn = document.getElementById('prettyJson');
+          var metaLine = document.getElementById('metaLine');
+          var descriptionText = document.getElementById('descriptionText');
+          var varsView = document.getElementById('varsView');
+          var overridesContainer = document.getElementById('overridesContainer');
+          var addOverrideBtn = document.getElementById('addOverride');
 
+          try { console.log('[httpbloke] webview init'); } catch {}
+          if (!urlInput || !nameInput || !bodyInput || !methodSelect || !responseCard || !sendBtn || !addHeaderBtn || !addParamBtn || !openSourceBtn || !paramsContainer || !headersContainer || !prettyBtn || !metaLine || !descriptionText || !varsView || !overridesContainer || !addOverrideBtn) {
+            console.error('HTTP Bloke: webview could not find required nodes');
+            if (responseCard) responseCard.textContent = 'Unable to load view.';
+            return;
+          }
           function renderRow(container, key = '', value = '', className = 'header-row', keyPlaceholder = 'Key', valuePlaceholder = 'Value') {
             const row = document.createElement('div');
             row.className = className;
@@ -892,22 +1008,22 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
 
           function renderResponse(res, missing = []) {
             if (!res) {
-              responseCard.innerHTML = '<span style="color:var(--danger)">Missing required placeholders: ' + (missing.join(', ') || '') + '</span>';
+              responseCard.textContent = missing.length ? 'Missing required placeholders: ' + missing.join(', ') : 'Missing data';
               return;
             }
-            const color = res.ok ? 'var(--accent)' : 'var(--danger)';
+            const statusClass = res.ok ? 'status-ok' : 'status-bad';
             const headers = Object.entries(res.headers || {})
               .map(([k,v]) => \`<div><strong>\${k}</strong></div><div>\${v}</div>\`)
               .join('');
-            const missingText = missing.length ? '<div class="mini" style="color:var(--danger);margin-top:6px;">Missing placeholders: ' + missing.join(', ') + '</div>' : '';
+            const missingText = missing.length ? '<div class="mini danger-text mt6">Missing placeholders: ' + missing.join(', ') + '</div>' : '';
             responseCard.innerHTML = \`
               <div class="row">
-                <div class="pill" style="color:\${color}">
+                <div class="pill \${statusClass}">
                   <span>\${res.status} \${res.statusText || ''}</span>
                 </div>
                 <div class="mini">⏱ \${res.duration} ms · \${res.size} bytes</div>
               </div>
-              <div class="mini" style="margin-top:8px;">\${res.url || ''}</div>
+              <div class="mini mt8">\${res.url || ''}</div>
               <div class="header-list">\${headers}</div>
               <div class="response-body">\${escapeHtml(formatJsonIfPossible(res.body || ''))}</div>
               \${missingText}
@@ -921,7 +1037,19 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
               .replace(/>/g, '&gt;');
           }
 
+          function setActiveTab(tabId) {
+            const tabs = Array.from(document.querySelectorAll('.tab'));
+            const panels = Array.from(document.querySelectorAll('.tab-panel'));
+            tabs.forEach(t => t.classList.remove('active'));
+            panels.forEach(p => p.classList.add('hidden'));
+            const tabEl = tabs.find(t => t.dataset.tab === tabId);
+            const panelEl = document.getElementById(tabId);
+            if (tabEl) tabEl.classList.add('active');
+            if (panelEl) panelEl.classList.remove('hidden');
+          }
+
           sendBtn.addEventListener('click', () => {
+            try { console.log('[httpbloke] send click'); } catch {}
             const payload = {
               name: nameInput.value.trim(),
               method: methodSelect.value,
@@ -929,8 +1057,14 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
               headers: collectKeyValues(headersContainer),
               body: bodyInput.value
             };
+            setActiveTab('response');
             responseCard.textContent = 'Sending...';
-            vscode.postMessage({ type: 'send', payload, overrides: collectKeyValues(overridesContainer) });
+            try {
+              vscode.postMessage({ type: 'send', payload, overrides: collectKeyValues(overridesContainer) });
+            } catch (err) {
+              console.error('HTTP Bloke postMessage failed', err);
+              responseCard.textContent = 'Failed to send request: ' + err;
+            }
           });
 
           addHeaderBtn.addEventListener('click', () => renderRow(headersContainer, '', '', 'header-row', 'Header', 'Value'));
@@ -942,18 +1076,16 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
           addOverrideBtn.addEventListener('click', () => renderRow(overridesContainer, '', '', 'header-row', 'Key', 'Value'));
 
           document.querySelectorAll('.tab').forEach(tab => {
-            tab.addEventListener('click', () => {
-              document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-              tab.classList.add('active');
-              document.querySelectorAll('.tab-panel').forEach(panel => panel.style.display = 'none');
-              const target = document.getElementById(tab.dataset.tab);
-              if (target) target.style.display = 'block';
-            });
+            tab.addEventListener('click', () => setActiveTab(tab.dataset.tab));
           });
 
           window.addEventListener('message', (event) => {
             const message = event.data;
+            if (message.type === 'ack') {
+              responseCard.textContent = 'Processing...';
+            }
             if (message.type === 'response') {
+              setActiveTab('response');
               if (message.payload) {
                 renderResponse(message.payload, message.missing || []);
               } else {
@@ -962,7 +1094,7 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
               renderVars(message.resolved || {});
             }
             if (message.type === 'error') {
-              responseCard.innerHTML = '<span style="color:var(--danger)">⚠ ' + message.payload + '</span>';
+              responseCard.textContent = '⚠ ' + message.payload;
             }
           });
 
@@ -992,7 +1124,7 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
               varsView.textContent = 'No variables resolved yet.';
               return;
             }
-            const entries = Object.entries(vars).map(([k,v]) => \`<div class="row" style="justify-content:space-between;"><span>\${k}</span><span class="mini">\${escapeHtml(String(v))}</span></div>\`).join('');
+            const entries = Object.entries(vars).map(([k,v]) => \`<div class="row justify-between"><span>\${k}</span><span class="mini">\${escapeHtml(String(v))}</span></div>\`).join('');
             varsView.innerHTML = entries;
           }
 
@@ -1017,7 +1149,17 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
             }
           });
 
-          hydrate();
+          try {
+            if (document.readyState === 'loading') {
+              document.addEventListener('DOMContentLoaded', hydrate, { once: true });
+            } else {
+              hydrate();
+            }
+          } catch (err) {
+            console.error('HTTP Bloke hydrate failed', err);
+            responseCard.textContent = 'Unable to load request data.';
+          }
+          })();
         </script>
       </body>
     </html>

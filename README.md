@@ -16,9 +16,9 @@ Lightweight VS Code extension that treats `.http` files like a mini collection r
 ### Commands
 - `HTTP Bloke: Refresh Tree` (`httpbloke.refresh`) – Rescan `.http` files.
 - `HTTP Bloke: Open Request` (`httpbloke.openRequest`) – Open a request from the tree or command palette.
-- `HTTP Bloke: Sort Requests by File Order` / `HTTP Bloke: Sort Requests Alphabetically` – Right-click a file node to switch request ordering (global; default is file order).
-- `HTTP Bloke: Sort This File by Order in File/Alphabetically` – Per-file override via file context menu.
+- `HTTP Bloke: Sort Requests by File Order/Alphabetically` – Global toggle for request ordering (use File Order for drag/drop reordering).
 - `HTTP Bloke: Pin/Unpin Request` – Pin favorites to the top of a file’s request list.
+- `HTTP Bloke: Edit File Variables / Add Request` – Right-click a file node to manage `@var` lines and append new requests from a panel.
 
 ### Development
 ```bash
@@ -47,6 +47,8 @@ You can mix workspace folders and extra roots; the tree will show each root as i
 - Name, method, URL, query params, headers, and body are all editable before sending. Query params are managed separately and appended to the URL on send.
 - `Pretty JSON` reformats the body for readability (does not alter on-disk files).
 - Tabs keep params/headers/body/response tidy; status/latency/size and headers are shown with the response body rendered prettily when possible.
+- Drag/drop: works when global sort is “by file order”. Drag requests within the same file to reorder; the `.http` file is rewritten in the new order.
+- File panel: clicking a file opens a panel to edit file-wide `@var` entries and append a new request without leaving the UI.
 - Vars tab shows resolved variables, highlights missing placeholders, and supports per-run overrides. Missing placeholders block the request until resolved. Keyboard shortcuts: `Cmd/Ctrl+Enter` send, `Alt+P` pretty JSON, `Alt+1..5` switch tabs.
 
 ### Request format

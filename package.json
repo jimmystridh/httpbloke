@@ -14,7 +14,8 @@
     "onView:httpExplorer",
     "onCommand:httpbloke.refresh",
     "onCommand:httpbloke.openRequest",
-    "onCommand:httpbloke.openSource"
+    "onCommand:httpbloke.openSource",
+    "onCommand:httpbloke.openFileConfig"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -50,11 +51,11 @@
       },
       {
         "command": "httpbloke.sort.natural",
-        "title": "HTTP Bloke: Sort Requests by File Order"
+        "title": "HTTP Bloke: Sort Requests (Global) by File Order"
       },
       {
         "command": "httpbloke.sort.alpha",
-        "title": "HTTP Bloke: Sort Requests Alphabetically"
+        "title": "HTTP Bloke: Sort Requests (Global) Alphabetically"
       },
       {
         "command": "httpbloke.pin",
@@ -65,12 +66,8 @@
         "title": "HTTP Bloke: Unpin Request"
       },
       {
-        "command": "httpbloke.sortFile.natural",
-        "title": "HTTP Bloke: Sort This File by Order in File"
-      },
-      {
-        "command": "httpbloke.sortFile.alpha",
-        "title": "HTTP Bloke: Sort This File Alphabetically"
+        "command": "httpbloke.openFileConfig",
+        "title": "HTTP Bloke: Edit File Variables / Add Request"
       }
     ],
     "menus": {
@@ -95,26 +92,21 @@
           "when": "view == httpExplorer && viewItem == httpFile",
           "group": "navigation"
         },
-        {
-          "command": "httpbloke.sort.alpha",
-          "when": "view == httpExplorer && viewItem == httpFile",
-          "group": "navigation"
-        },
-        {
-          "command": "httpbloke.sortFile.natural",
-          "when": "view == httpExplorer && viewItem == httpFile",
-          "group": "navigation@2"
-        },
-        {
-          "command": "httpbloke.sortFile.alpha",
-          "when": "view == httpExplorer && viewItem == httpFile",
-          "group": "navigation@2"
-        },
-        {
-          "command": "httpbloke.pin",
-          "when": "view == httpExplorer && viewItem == httpRequest",
-          "group": "navigation@3"
-        },
+      {
+        "command": "httpbloke.sort.alpha",
+        "when": "view == httpExplorer && viewItem == httpFile",
+        "group": "navigation"
+      },
+      {
+        "command": "httpbloke.openFileConfig",
+        "when": "view == httpExplorer && viewItem == httpFile",
+        "group": "navigation@2"
+      },
+      {
+        "command": "httpbloke.pin",
+        "when": "view == httpExplorer && viewItem == httpRequest",
+        "group": "navigation@3"
+      },
         {
           "command": "httpbloke.unpin",
           "when": "view == httpExplorer && viewItem == httpRequestPinned",
