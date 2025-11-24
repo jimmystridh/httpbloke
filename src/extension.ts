@@ -44,7 +44,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('httpbloke.openRequest', (arg: unknown) => {
       const request = toHttpRequest(arg);
       if (request) {
-        openRequestPanel(context, request);
+        openRequestPanel(context, provider, request);
       }
     }),
     vscode.commands.registerCommand('httpbloke.openSource', (arg: unknown) => {
@@ -55,6 +55,30 @@ export function activate(context: vscode.ExtensionContext) {
     }),
     vscode.commands.registerCommand('httpbloke.sort.natural', () => provider.setSortOrder('natural')),
     vscode.commands.registerCommand('httpbloke.sort.alpha', () => provider.setSortOrder('alphabetical')),
+    vscode.commands.registerCommand('httpbloke.pin', (arg: unknown) => {
+      const request = toHttpRequest(arg);
+      if (request) {
+        provider.togglePin(request, true);
+      }
+    }),
+    vscode.commands.registerCommand('httpbloke.unpin', (arg: unknown) => {
+      const request = toHttpRequest(arg);
+      if (request) {
+        provider.togglePin(request, false);
+      }
+    }),
+    vscode.commands.registerCommand('httpbloke.sortFile.natural', (arg: unknown) => {
+      const fileNode = toFileNode(arg);
+      if (fileNode) {
+        provider.setFileSort(fileNode.uri, 'natural');
+      }
+    }),
+    vscode.commands.registerCommand('httpbloke.sortFile.alpha', (arg: unknown) => {
+      const fileNode = toFileNode(arg);
+      if (fileNode) {
+        provider.setFileSort(fileNode.uri, 'alphabetical');
+      }
+    }),
     vscode.workspace.onDidChangeConfiguration(event => {
       if (event.affectsConfiguration('httpbloke.additionalRoots')) {
         provider.resetWatchers();
@@ -69,16 +93,27 @@ export function deactivate() {
   // nothing to clean up
 }
 
+export { openSource };
+
 class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
   private tree: TreeNode[] = [];
   private emitter = new vscode.EventEmitter<TreeNode | undefined | void>();
   private watchers: vscode.FileSystemWatcher[] = [];
   private methodIcons: MethodIconCache = new Map();
   private sortOrder: 'natural' | 'alphabetical';
+  private perFileSort: Map<string, 'natural' | 'alphabetical'>;
+  private pinned: Set<string>;
+  private lastStatus: Map<string, number>;
   readonly onDidChangeTreeData = this.emitter.event;
 
   constructor(private context: vscode.ExtensionContext) {
     this.sortOrder = (context.globalState.get<'natural' | 'alphabetical'>('httpbloke.sortOrder') || 'natural');
+    this.perFileSort = new Map(Object.entries(context.globalState.get<Record<string, string>>('httpbloke.perFileSort') || {})) as Map<
+      string,
+      'natural' | 'alphabetical'
+    >;
+    this.pinned = new Set(context.globalState.get<string[]>('httpbloke.pins') || []);
+    this.lastStatus = new Map(Object.entries(context.globalState.get<Record<string, number>>('httpbloke.lastStatus') || {}));
     this.refresh();
     this.resetWatchers();
   }
@@ -108,6 +143,29 @@ class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
     this.refresh();
   }
 
+  setFileSort(file: vscode.Uri, order: 'natural' | 'alphabetical') {
+    this.perFileSort.set(file.fsPath, order);
+    this.context.globalState.update('httpbloke.perFileSort', Object.fromEntries(this.perFileSort));
+    this.refresh();
+  }
+
+  togglePin(request: HttpRequest, value: boolean) {
+    const id = request.id;
+    if (value) {
+      this.pinned.add(id);
+    } else {
+      this.pinned.delete(id);
+    }
+    this.context.globalState.update('httpbloke.pins', Array.from(this.pinned));
+    this.refresh();
+  }
+
+  setLastStatus(request: HttpRequest, status: number) {
+    this.lastStatus.set(request.id, status);
+    this.context.globalState.update('httpbloke.lastStatus', Object.fromEntries(this.lastStatus));
+    this.emitter.fire(undefined);
+  }
+
   getTreeItem(element: TreeNode): vscode.TreeItem {
     if (element.type === 'folder') {
       const item = new vscode.TreeItem(element.label, vscode.TreeItemCollapsibleState.Expanded);
@@ -126,18 +184,28 @@ class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
     }
 
     const request = element.request;
-    const label = request.name || `${request.method} ${request.url}`;
+    const label = this.pinned.has(request.id) ? `★ ${request.name || `${request.method} ${request.url}`}` : (request.name || `${request.method} ${request.url}`);
     const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
-    const desc = request.name ? `${request.method.toUpperCase()} ${request.url}` : undefined;
-    if (desc) {
-      item.description = desc;
+    const last = this.lastStatus.get(request.id);
+    const descParts: string[] = [];
+    if (request.name) {
+      descParts.push(`${request.method.toUpperCase()} ${request.url}`);
     }
-    item.contextValue = 'httpRequest';
+    if (last !== undefined) {
+      descParts.push(`· ${last}`);
+    }
+    if (descParts.length) {
+      item.description = descParts.join(' ');
+    }
+    item.contextValue = this.pinned.has(request.id) ? 'httpRequestPinned' : 'httpRequest';
     item.iconPath = this.methodIcon(request.method);
     const tooltipParts = [
       `**${request.method}** ${request.url}`,
       request.description ? `\n\n${request.description}` : ''
     ];
+    if (last !== undefined) {
+      tooltipParts.push(`\n\nLast status: ${last}`);
+    }
     item.tooltip = new vscode.MarkdownString(tooltipParts.join(''));
     item.command = {
       command: 'httpbloke.openRequest',
@@ -229,6 +297,8 @@ class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
         };
         fileNode.children.push(node);
       });
+      const order = this.perFileSort.get(file.fsPath) || this.sortOrder;
+      reorderRequests(fileNode, order, this.pinned);
     }
 
     const rootNodes = Array.from(folders.values()).filter(f => f.key.split('/').filter(Boolean).length === 0);
@@ -250,7 +320,8 @@ class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
           sortNodes(n.children, 'folder');
         }
         if (n.type === 'file') {
-          sortNodes(n.children, 'file');
+          const order = this.perFileSort.get(n.uri.fsPath) || this.sortOrder;
+          reorderRequests(n, order, this.pinned);
         }
       });
     };
@@ -349,7 +420,7 @@ class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
   }
 }
 
-async function openRequestPanel(context: vscode.ExtensionContext, request: HttpRequest) {
+async function openRequestPanel(context: vscode.ExtensionContext, provider: HttpTreeDataProvider, request: HttpRequest) {
   const panel = vscode.window.createWebviewPanel(
     'httpRequest',
     request.name,
@@ -384,7 +455,7 @@ async function openRequestPanel(context: vscode.ExtensionContext, request: HttpR
         id: request.id,
         fileKey: request.file.fsPath
       };
-    try {
+      try {
         const fileText = (await vscode.workspace.fs.readFile(request.file)).toString();
         const result = await sendRequestWithState(req, fileText, fetch as any);
         panel.webview.postMessage({
@@ -393,25 +464,55 @@ async function openRequestPanel(context: vscode.ExtensionContext, request: HttpR
           missing: result.missing,
           resolved: result.resolved
         });
+        if (result.response) {
+          provider.setLastStatus(request, result.response.status);
+        }
       } catch (err: any) {
         panel.webview.postMessage({ type: 'error', payload: err?.message ?? String(err) });
       }
     }
     if (message.type === 'openSource') {
-      await openSource(request);
+      const latest = await findRequestInFile(request);
+      await openSource(latest || request);
     }
   });
 }
 
 async function openSource(request: HttpRequest) {
+  let startLine = request.startLine;
+  if (startLine === undefined) {
+    try {
+      const content = (await vscode.workspace.fs.readFile(request.file)).toString();
+      const parsed = parseHttpText(content, request.file.fsPath);
+      const match = parsed.requests.find(r => r.id === request.id || r.alias === request.alias || r.name === request.name);
+      if (match?.startLine !== undefined) {
+        startLine = match.startLine;
+      }
+    } catch {
+      // ignore, fallback to 0
+    }
+  }
+
   const doc = await vscode.workspace.openTextDocument(request.file);
   const editor = await vscode.window.showTextDocument(doc, { preview: false });
-  if (request.startLine !== undefined) {
-    const line = Math.max(0, request.startLine);
-    const range = new vscode.Range(line, 0, line, Number.MAX_SAFE_INTEGER);
-    editor.selection = new vscode.Selection(range.start, range.end);
-    editor.revealRange(range, vscode.TextEditorRevealType.AtTop);
+  const line = Math.max(0, startLine ?? 0);
+  const range = new vscode.Range(line, 0, line, Number.MAX_SAFE_INTEGER);
+  editor.selection = new vscode.Selection(range.start, range.end);
+  editor.revealRange(range, vscode.TextEditorRevealType.AtTop);
+}
+
+async function findRequestInFile(request: HttpRequest): Promise<HttpRequest | undefined> {
+  try {
+    const content = (await vscode.workspace.fs.readFile(request.file)).toString();
+    const parsed = parseHttpText(content, request.file.fsPath);
+    const found = parsed.requests.find(r => r.id === request.id || r.alias === request.alias || r.name === request.name);
+    if (found) {
+      return { ...found, file: request.file };
+    }
+  } catch {
+    return undefined;
   }
+  return undefined;
 }
 
 function toHttpRequest(arg: any): HttpRequest | undefined {
@@ -734,6 +835,9 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
   const varsView = document.getElementById('varsView');
   const overridesContainer = document.getElementById('overridesContainer');
   const addOverrideBtn = document.getElementById('addOverride');
+  const varsView = document.getElementById('varsView');
+  const overridesContainer = document.getElementById('overridesContainer');
+  const addOverrideBtn = document.getElementById('addOverride');
 
           function renderRow(container, key = '', value = '', className = 'header-row', keyPlaceholder = 'Key', valuePlaceholder = 'Value') {
             const row = document.createElement('div');
@@ -786,11 +890,11 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
             }
           }
 
-  function renderResponse(res, missing = []) {
-    if (!res) {
-      responseCard.textContent = 'Missing required placeholders before send.';
-      return;
-    }
+          function renderResponse(res, missing = []) {
+            if (!res) {
+              responseCard.innerHTML = '<span style="color:var(--danger)">Missing required placeholders: ' + (missing.join(', ') || '') + '</span>';
+              return;
+            }
             const color = res.ok ? 'var(--accent)' : 'var(--danger)';
             const headers = Object.entries(res.headers || {})
               .map(([k,v]) => \`<div><strong>\${k}</strong></div><div>\${v}</div>\`)
@@ -817,25 +921,25 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
               .replace(/>/g, '&gt;');
           }
 
-  sendBtn.addEventListener('click', () => {
-    const payload = {
-      name: nameInput.value.trim(),
-      method: methodSelect.value,
-      url: buildUrl(urlInput.value.trim(), collectKeyValues(paramsContainer)),
-      headers: collectKeyValues(headersContainer),
-      body: bodyInput.value
-    };
-    responseCard.textContent = 'Sending...';
-    vscode.postMessage({ type: 'send', payload, overrides: collectKeyValues(overridesContainer) });
-  });
+          sendBtn.addEventListener('click', () => {
+            const payload = {
+              name: nameInput.value.trim(),
+              method: methodSelect.value,
+              url: buildUrl(urlInput.value.trim(), collectKeyValues(paramsContainer)),
+              headers: collectKeyValues(headersContainer),
+              body: bodyInput.value
+            };
+            responseCard.textContent = 'Sending...';
+            vscode.postMessage({ type: 'send', payload, overrides: collectKeyValues(overridesContainer) });
+          });
 
-  addHeaderBtn.addEventListener('click', () => renderRow(headersContainer, '', '', 'header-row', 'Header', 'Value'));
-  addParamBtn.addEventListener('click', () => renderRow(paramsContainer, '', '', 'header-row', 'Key', 'Value'));
-  openSourceBtn.addEventListener('click', () => vscode.postMessage({ type: 'openSource' }));
-  prettyBtn.addEventListener('click', () => {
-    bodyInput.value = formatJsonIfPossible(bodyInput.value);
-  });
-  addOverrideBtn.addEventListener('click', () => renderRow(overridesContainer, '', '', 'header-row', 'Key', 'Value'));
+          addHeaderBtn.addEventListener('click', () => renderRow(headersContainer, '', '', 'header-row', 'Header', 'Value'));
+          addParamBtn.addEventListener('click', () => renderRow(paramsContainer, '', '', 'header-row', 'Key', 'Value'));
+          openSourceBtn.addEventListener('click', () => vscode.postMessage({ type: 'openSource' }));
+          prettyBtn.addEventListener('click', () => {
+            bodyInput.value = formatJsonIfPossible(bodyInput.value);
+          });
+          addOverrideBtn.addEventListener('click', () => renderRow(overridesContainer, '', '', 'header-row', 'Key', 'Value'));
 
           document.querySelectorAll('.tab').forEach(tab => {
             tab.addEventListener('click', () => {
@@ -892,6 +996,27 @@ function getWebviewContent(initial: any, webview: vscode.Webview): string {
             varsView.innerHTML = entries;
           }
 
+          window.addEventListener('keydown', (e) => {
+            const meta = e.metaKey || e.ctrlKey;
+            if (meta && e.key === 'Enter') {
+              e.preventDefault();
+              sendBtn.click();
+            }
+            if (e.altKey && (e.key === 'p' || e.key === 'P')) {
+              e.preventDefault();
+              prettyBtn.click();
+            }
+            const tabKeys = ['1','2','3','4','5'];
+            if (e.altKey && tabKeys.includes(e.key)) {
+              e.preventDefault();
+              const index = parseInt(e.key, 10) - 1;
+              const tabs = Array.from(document.querySelectorAll('.tab'));
+              if (tabs[index]) {
+                tabs[index].dispatchEvent(new Event('click'));
+              }
+            }
+          });
+
           hydrate();
         </script>
       </body>
@@ -916,4 +1041,26 @@ function nodeLabel(node: TreeNode): string {
     return node.label;
   }
   return node.request.name;
+}
+
+function toFileNode(arg: any): FileNode | undefined {
+  if (!arg) return undefined;
+  if ((arg as FileNode).type === 'file') return arg as FileNode;
+  return undefined;
+}
+
+function reorderRequests(fileNode: FileNode, order: 'natural' | 'alphabetical', pinned: Set<string>) {
+  const children = fileNode.children;
+  const pinnedNodes = children.filter(c => pinned.has(c.request.id));
+  const rest = children.filter(c => !pinned.has(c.request.id));
+
+  const sortList = (list: RequestNode[]) =>
+    list.slice().sort((a, b) => nodeLabel(a).localeCompare(nodeLabel(b)));
+
+  const finalList =
+    order === 'alphabetical'
+      ? [...sortList(pinnedNodes), ...sortList(rest)]
+      : [...pinnedNodes, ...rest];
+
+  fileNode.children = finalList;
 }

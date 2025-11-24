@@ -55,6 +55,22 @@
       {
         "command": "httpbloke.sort.alpha",
         "title": "HTTP Bloke: Sort Requests Alphabetically"
+      },
+      {
+        "command": "httpbloke.pin",
+        "title": "HTTP Bloke: Pin Request"
+      },
+      {
+        "command": "httpbloke.unpin",
+        "title": "HTTP Bloke: Unpin Request"
+      },
+      {
+        "command": "httpbloke.sortFile.natural",
+        "title": "HTTP Bloke: Sort This File by Order in File"
+      },
+      {
+        "command": "httpbloke.sortFile.alpha",
+        "title": "HTTP Bloke: Sort This File Alphabetically"
       }
     ],
     "menus": {
@@ -68,11 +84,11 @@
       "view/item/context": [
         {
           "command": "httpbloke.openRequest",
-          "when": "view == httpExplorer && viewItem == httpRequest"
+          "when": "view == httpExplorer && (viewItem == httpRequest || viewItem == httpRequestPinned)"
         },
         {
           "command": "httpbloke.openSource",
-          "when": "view == httpExplorer && viewItem == httpRequest"
+          "when": "view == httpExplorer && (viewItem == httpRequest || viewItem == httpRequestPinned)"
         },
         {
           "command": "httpbloke.sort.natural",
@@ -83,6 +99,26 @@
           "command": "httpbloke.sort.alpha",
           "when": "view == httpExplorer && viewItem == httpFile",
           "group": "navigation"
+        },
+        {
+          "command": "httpbloke.sortFile.natural",
+          "when": "view == httpExplorer && viewItem == httpFile",
+          "group": "navigation@2"
+        },
+        {
+          "command": "httpbloke.sortFile.alpha",
+          "when": "view == httpExplorer && viewItem == httpFile",
+          "group": "navigation@2"
+        },
+        {
+          "command": "httpbloke.pin",
+          "when": "view == httpExplorer && viewItem == httpRequest",
+          "group": "navigation@3"
+        },
+        {
+          "command": "httpbloke.unpin",
+          "when": "view == httpExplorer && viewItem == httpRequestPinned",
+          "group": "navigation@3"
         }
       ]
     },

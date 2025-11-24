@@ -55,7 +55,7 @@ export function parseHttpText(text: string, fileKey: string): ParsedFile {
   const fileDesc: string[] = [];
 
   const pushRequest = (blockLines: string[], startLine: number, nameHint?: string) => {
-    const parsed = parseBlock(blockLines.join('\n').trim(), nameHint, fileKey, requests.length);
+    const parsed = parseBlock(blockLines.join('\n').trim(), nameHint, fileKey, requests.length, startLine);
     if (parsed) {
       actions.push({ type: 'request', request: parsed });
       requests.push(parsed);
@@ -132,7 +132,8 @@ function parseBlock(
   block: string,
   nameHint: string | undefined,
   fileKey: string,
-  index: number
+  index: number,
+  startLineBase: number
 ): PlainRequest | undefined {
   const lines = block.split(/\r?\n/);
   let cursor = 0;
@@ -195,7 +196,7 @@ function parseBlock(
     body,
     id: `${fileKey}#${index}`,
     fileKey,
-    startLine: cursor > 0 ? cursor : 0,
+    startLine: startLineBase + cursor,
     description: descLines.join('\n').trim() || undefined
   };
   return request;
