@@ -19,7 +19,7 @@ export async function openFileConfigPanel(context: vscode.ExtensionContext, prov
 
   panel.webview.onDidReceiveMessage(async message => {
     if (message.type === 'saveVars') {
-      await writeVars(uri, message.vars as FileVars[]);
+      await saveFileConfig(uri, message.vars as FileVars[], message.fileName, message.fileDescription);
       await provider.refresh();
     }
     if (message.type === 'addRequest') {
@@ -39,17 +39,32 @@ async function loadInitial(uri: vscode.Uri) {
       vars.push({ key: action.key, value: action.value });
     }
   });
-  return { vars };
+  return { vars, fileName: parsed.fileName, fileDescription: parsed.fileDescription };
 }
 
-async function writeVars(uri: vscode.Uri, vars: FileVars[]) {
+async function saveFileConfig(uri: vscode.Uri, vars: FileVars[], fileName?: string, description?: string) {
   const buffer = await vscode.workspace.fs.readFile(uri);
   const lines = buffer.toString().split(/\r?\n/);
   const parsed = parseHttpText(buffer.toString(), uri.fsPath);
   const firstRequestStart = parsed.requests.length ? Math.min(...parsed.requests.map(r => r.startLine || 0)) : lines.length;
   const rest = lines.slice(firstRequestStart).join('\n').trimStart();
+
+  const preamble: string[] = [];
+  if (fileName) {
+    preamble.push(`# @name ${fileName}`);
+  }
+  if (description) {
+    description.split('\n').forEach(line => preamble.push(`# ${line}`));
+  }
+
   const varLines = vars.filter(v => v.key.trim() !== '').map(v => `@${v.key.trim()} = ${v.value}`);
-  const newContent = [varLines.join('\n'), '', rest].filter(Boolean).join('\n');
+  
+  const parts = [];
+  if (preamble.length > 0) parts.push(preamble.join('\n'));
+  if (varLines.length > 0) parts.push(varLines.join('\n'));
+  if (rest) parts.push('', rest);
+  
+  const newContent = parts.join('\n');
   await vscode.workspace.fs.writeFile(uri, Buffer.from(newContent));
 }
 
@@ -71,7 +86,7 @@ async function appendRequest(uri: vscode.Uri, request: any) {
   await vscode.workspace.fs.writeFile(uri, Buffer.from(newContent));
 }
 
-function getFileWebview(webview: vscode.Webview, initial: { vars: FileVars[] }) {
+function getFileWebview(webview: vscode.Webview, initial: { vars: FileVars[]; fileName?: string; fileDescription?: string }) {
   const nonce = generateNonce();
   const payload = JSON.stringify(initial).replace(/</g, '\\u003c');
   return /* html */ `
@@ -90,14 +105,29 @@ function getFileWebview(webview: vscode.Webview, initial: { vars: FileVars[] }) 
         .primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
         .ghost { background: var(--vscode-sideBar-background); color: inherit; }
         .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+        label { display: block; margin-bottom: 4px; font-size: 12px; color: var(--vscode-descriptionForeground); }
+        .mb8 { margin-bottom: 8px; }
       </style>
     </head>
     <body>
       <div class="section">
+        <h2>File Config</h2>
+        <div class="mb8">
+          <label>Name / Alias</label>
+          <input id="fileName" placeholder="Display name" />
+        </div>
+        <div>
+          <label>Description</label>
+          <textarea id="fileDescription" rows="2" placeholder="File description"></textarea>
+        </div>
+      </div>
+      <div class="section">
         <h2>File Variables</h2>
         <div id="vars"></div>
         <button class="ghost" id="addVar">Add variable</button>
-        <button class="primary" id="saveVars">Save variables</button>
+      </div>
+      <div class="mb8">
+        <button class="primary" id="saveVars">Save Changes</button>
       </div>
       <div class="section">
         <h2>Add Request</h2>
@@ -130,6 +160,8 @@ function getFileWebview(webview: vscode.Webview, initial: { vars: FileVars[] }) 
         const vscode = acquireVsCodeApi();
         const initial = ${payload};
         const varsContainer = document.getElementById('vars');
+        const fileNameInput = document.getElementById('fileName');
+        const fileDescInput = document.getElementById('fileDescription');
         const addVarBtn = document.getElementById('addVar');
         const saveVarsBtn = document.getElementById('saveVars');
         const reqName = document.getElementById('reqName');
@@ -155,6 +187,8 @@ function getFileWebview(webview: vscode.Webview, initial: { vars: FileVars[] }) 
           varsContainer.innerHTML = '';
           (initial.vars || []).forEach(v => renderVarRow(v.key, v.value));
           if (varsContainer.children.length === 0) renderVarRow();
+          fileNameInput.value = initial.fileName || '';
+          fileDescInput.value = initial.fileDescription || '';
         }
 
         function collectVars() {
@@ -169,7 +203,12 @@ function getFileWebview(webview: vscode.Webview, initial: { vars: FileVars[] }) 
 
         addVarBtn.addEventListener('click', () => renderVarRow());
         saveVarsBtn.addEventListener('click', () => {
-          vscode.postMessage({ type: 'saveVars', vars: collectVars() });
+          vscode.postMessage({ 
+            type: 'saveVars', 
+            vars: collectVars(),
+            fileName: fileNameInput.value.trim(),
+            fileDescription: fileDescInput.value.trim()
+          });
         });
 
         addReqBtn.addEventListener('click', () => {
