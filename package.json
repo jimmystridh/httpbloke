@@ -24,7 +24,7 @@
         {
           "id": "httpbloke",
           "title": "HTTP Bloke",
-          "icon": "resources/http.svg"
+          "icon": "resources/httpbloke_icon.png"
         }
       ]
     },
