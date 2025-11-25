@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import fetch from 'node-fetch';
 import { ParsedFile, PlainRequest, sendRequestWithState, parseHttpText, clearRuntimeState } from './httpEngine';
+import { reorderRequestsText, reorderRequestsByIndex } from './reorderEngine';
 import { openFileConfigPanel } from './filePanel';
 
 type HttpRequest = PlainRequest & { file: vscode.Uri };
@@ -38,7 +39,7 @@ class HttpDragAndDropController implements vscode.TreeDragAndDropController<Tree
 
   constructor(private provider: HttpTreeDataProvider) {}
 
-  handleDrag(source: readonly TreeNode[], dataTransfer: vscode.DataTransfer) {
+  handleDrag(source: readonly TreeNode[], dataTransfer: vscode.DataTransfer, _token: vscode.CancellationToken) {
     const node = source.find(s => (s as RequestNode).type === 'request') as RequestNode | undefined;
     if (!node || node.type !== 'request') {
       return;
@@ -50,7 +51,7 @@ class HttpDragAndDropController implements vscode.TreeDragAndDropController<Tree
     dataTransfer.set('application/vnd.httpbloke-request', new vscode.DataTransferItem(JSON.stringify(payload)));
   }
 
-  async handleDrop(target: TreeNode | undefined, dataTransfer: vscode.DataTransfer) {
+  async handleDrop(target: TreeNode | undefined, dataTransfer: vscode.DataTransfer, _token: vscode.CancellationToken) {
     const item = dataTransfer.get('application/vnd.httpbloke-request');
     if (!item) {
       return;
@@ -62,11 +63,13 @@ class HttpDragAndDropController implements vscode.TreeDragAndDropController<Tree
       return;
     }
     const targetNode = target;
-    if (!targetNode || (targetNode.type !== 'request' && targetNode.type !== 'file')) {
-      return;
-    }
+    const targetFile =
+      targetNode && targetNode.type === 'request'
+        ? targetNode.request.file.fsPath
+        : targetNode && targetNode.type === 'file'
+          ? targetNode.uri.fsPath
+          : parsed.file;
 
-    const targetFile = targetNode.type === 'request' ? targetNode.request.file.fsPath : targetNode.uri.fsPath;
     if (parsed.file !== targetFile) {
       return;
     }
@@ -75,9 +78,13 @@ class HttpDragAndDropController implements vscode.TreeDragAndDropController<Tree
       return;
     }
 
-    const targetId = targetNode.type === 'request' ? targetNode.request.id : undefined;
-    const position = 'before';
-    await this.provider.reorderRequestsInFile(vscode.Uri.file(parsed.file), parsed.id, targetId, position);
+    const targetId = targetNode && targetNode.type === 'request' ? targetNode.request.id : undefined;
+    await this.provider.reorderRequestsInFile(
+      vscode.Uri.file(parsed.file),
+      parsed.id,
+      targetId,
+      targetId ? 'before' : 'after'
+    );
   }
 }
 
@@ -335,18 +342,14 @@ export class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
       const folderNode = ensureFolder(folderParts, file);
       const parsed = await parseHttpFile(file);
       const fileNode = ensureFile(folderNode, file, parsed.fileName, parsed.fileDescription);
-      parsed.requests.forEach((req, index) => {
-        const node: RequestNode = {
-          type: 'request',
-          request: {
-            ...req,
-            id: `${file.fsPath}#${index}`
-          }
-        };
-        fileNode.children.push(node);
-      });
-      const order = this.perFileSort.get(file.fsPath) || this.sortOrder;
-      reorderRequests(fileNode, order, this.pinned);
+      const reqNodes: RequestNode[] = parsed.requests.map((req, index) => ({
+        type: 'request',
+        request: {
+          ...req,
+          id: `${file.fsPath}#${index}`
+        }
+      }));
+      fileNode.children = reorderRequestsList(reqNodes, this.sortOrder, this.pinned);
     }
 
     const rootNodes = Array.from(folders.values()).filter(f => f.key.split('/').filter(Boolean).length === 0);
@@ -368,8 +371,9 @@ export class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
           sortNodes(n.children, 'folder');
         }
         if (n.type === 'file') {
-          const order = this.sortOrder;
-          reorderRequests(n, order, this.pinned);
+          if (this.sortOrder === 'alphabetical') {
+            n.children = reorderRequestsList(n.children, 'alphabetical', this.pinned);
+          }
         }
       });
     };
@@ -470,45 +474,33 @@ export class HttpTreeDataProvider implements vscode.TreeDataProvider<TreeNode> {
   async reorderRequestsInFile(file: vscode.Uri, fromId: string, targetId: string | undefined, position: 'before' | 'after' | string) {
     const buffer = await vscode.workspace.fs.readFile(file);
     const text = buffer.toString();
-    const lines = text.split(/\r?\n/);
-    const parsed = parseHttpText(text, file.fsPath);
-    if (parsed.requests.length === 0) return;
-    const requests = parsed.requests;
-    const blocks: { id: string; text: string }[] = [];
-    const starts = requests
-      .map(r => r.startLine ?? 0)
-      .sort((a, b) => a - b);
-    const preambleEnd = starts[0];
-    const preamble = lines.slice(0, preambleEnd).join('\n');
+    
+    const newContent = reorderRequestsText(
+      text,
+      file.fsPath,
+      fromId,
+      targetId,
+      (position === 'before' || position === 'after') ? position : 'after'
+    );
 
-    for (let i = 0; i < requests.length; i++) {
-      const startLine = requests[i].startLine ?? 0;
-      const endLine = i < requests.length - 1 ? requests[i + 1].startLine ?? lines.length : lines.length;
-      const blockText = lines.slice(startLine, endLine).join('\n');
-      blocks.push({ id: requests[i].id, text: blockText });
+    if (newContent !== text) {
+      await vscode.workspace.fs.writeFile(file, Buffer.from(newContent));
+      clearRuntimeState(file.fsPath);
+      await this.refresh();
     }
+  }
 
-    const fromIdx = blocks.findIndex(b => b.id === fromId);
-    const toIdx = targetId ? blocks.findIndex(b => b.id === targetId) : blocks.length - 1;
-    if (fromIdx === -1 || toIdx === -1) {
-      return;
-    }
-    const [moved] = blocks.splice(fromIdx, 1);
-    const normalizedPos = position === 'after' ? 'after' : 'before';
-    let insertPos = normalizedPos === 'after' ? toIdx : toIdx;
-    if (normalizedPos === 'after' && fromIdx < toIdx) {
-      insertPos = toIdx;
-    } else if (normalizedPos === 'after' && fromIdx > toIdx) {
-      insertPos = toIdx + 1;
-    } else if (normalizedPos === 'before' && fromIdx < toIdx) {
-      insertPos = toIdx - 1;
-    }
-    blocks.splice(Math.min(insertPos, blocks.length), 0, moved);
+  async reorderToIndex(file: vscode.Uri, fromId: string, gapIndex: number) {
+    const buffer = await vscode.workspace.fs.readFile(file);
+    const text = buffer.toString();
+    
+    const newContent = reorderRequestsByIndex(text, file.fsPath, fromId, gapIndex);
 
-    const newContent = [preamble, ...blocks.map(b => b.text)].filter(Boolean).join('\n');
-    await vscode.workspace.fs.writeFile(file, Buffer.from(newContent));
-    clearRuntimeState(file.fsPath);
-    await this.refresh();
+    if (newContent !== text) {
+      await vscode.workspace.fs.writeFile(file, Buffer.from(newContent));
+      clearRuntimeState(file.fsPath);
+      await this.refresh();
+    }
   }
 }
 
@@ -1192,17 +1184,14 @@ function toFileNode(arg: any): FileNode | undefined {
 }
 
 function reorderRequests(fileNode: FileNode, order: 'natural' | 'alphabetical', pinned: Set<string>) {
-  const children = fileNode.children;
-  const pinnedNodes = children.filter(c => pinned.has(c.request.id));
-  const rest = children.filter(c => !pinned.has(c.request.id));
+  fileNode.children = reorderRequestsList(fileNode.children, order, pinned);
+}
 
-  const sortList = (list: RequestNode[]) =>
-    list.slice().sort((a, b) => nodeLabel(a).localeCompare(nodeLabel(b)));
-
-  const finalList =
-    order === 'alphabetical'
-      ? [...sortList(pinnedNodes), ...sortList(rest)]
-      : [...pinnedNodes, ...rest];
-
-  fileNode.children = finalList;
+function reorderRequestsList(requests: RequestNode[], order: 'natural' | 'alphabetical', pinned: Set<string>): RequestNode[] {
+  const pinnedNodes = requests.filter(c => pinned.has(c.request.id));
+  const rest = requests.filter(c => !pinned.has(c.request.id));
+  const sortList = (list: RequestNode[]) => list.slice().sort((a, b) => nodeLabel(a).localeCompare(nodeLabel(b)));
+  const combined =
+    order === 'alphabetical' ? [...sortList(pinnedNodes), ...sortList(rest)] : [...pinnedNodes, ...rest];
+  return combined;
 }

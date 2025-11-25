@@ -170,6 +170,7 @@ function parseBlock(
 
   const method = match[1].toUpperCase();
   const url = match[2].trim();
+  const methodLineIndex = cursor;
   cursor++;
 
   const headers: Record<string, string> = {};
@@ -196,7 +197,7 @@ function parseBlock(
     body,
     id: `${fileKey}#${index}`,
     fileKey,
-    startLine: startLineBase + cursor,
+    startLine: startLineBase + methodLineIndex,
     description: descLines.join('\n').trim() || undefined
   };
   return request;
